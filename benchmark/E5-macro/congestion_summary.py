@@ -2,10 +2,11 @@
 """Join the congestion driver's heal times with the apiserver request logs.
 
 For every row of results/E5-congestion-<mode>.csv, count in the matching
-results/requests-cong-<mode>-q<qps>.log the status-subresource PATCH
-requests inside the point's [t0, t2] window, split by author: the SUT (the
-delta-gateway controller, default client user agent) versus the driver
-(user agent "bench-driver", whose patches are the tamperings themselves).
+results/requests-cong-<mode>-q<qps>.log the status-subresource writes
+(PATCH, or PUT as istiod issues them) inside the point's [t0, t2] window,
+split by author: the SUT (the controller under test, any other user agent)
+versus the driver (user agent "bench-driver", whose patches are the
+tamperings themselves).
 Emits results/E5-congestion.csv with one row per point:
 
     mode,qps,regions,burst,heal_ms,sut_patches,driver_patches,per_fix
@@ -31,7 +32,7 @@ def count_patches(log_path, t0, t2):
                     ev = json.loads(line)
                 except json.JSONDecodeError:
                     continue
-                if ev.get("verb") != "patch":
+                if ev.get("verb") not in ("patch", "update"):
                     continue
                 if "/status" not in ev.get("requestURI", ""):
                     continue

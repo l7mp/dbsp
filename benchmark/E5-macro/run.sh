@@ -230,6 +230,7 @@ start_sut() {
             PILOT_DEBOUNCE_MAX="${ISTIO_DEBOUNCE_MAX:-0ms}" \
             "$ISTIO_BIN" discovery --kubeconfig $PLANT_DIR/kubeconfig \
             --meshConfig /tmp/e5-meshconfig.yaml \
+            ${SUT_QPS:+--kubernetesApiQPS "$SUT_QPS"} ${SUT_BURST:+--kubernetesApiBurst "$SUT_BURST"} \
             > "/tmp/e5-istiod-$label.log" 2>&1 &
         SUT_PID=$!
         XDS_ADDR="127.0.0.1:15010"
@@ -407,6 +408,12 @@ for q in $CONG_QPS; do
                 --trace=multiregion --regions="$DISTURB_R" --burst="$CONG_BURST" --qps="$q" || true
         fi
     done
+    # istiod behind the same client budget: the contender whose status
+    # writer reconciles against the live status.
+    if [ "$ISTIO" = yes ]; then
+        SUT_QPS=$q SUT_BURST=$q point congestion.js istio "cong-istio-q$q" --trace=multiregion \
+            --regions="$DISTURB_R" --burst="$CONG_BURST" --qps="$q" || true
+    fi
 done
 
 # --- Phase 3: corners (mega-vhost, endpoint-heavy, saturation). smith

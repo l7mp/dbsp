@@ -87,11 +87,23 @@ stack.write("Gateway", world.gateways);
 stack.write("Service", world.services);
 stack.write("EndpointSlice", world.slices);
 stack.write(routeKind, world.routes);
-await stack.waitUntil(
-  () => stack.taps.lds.events >= world.gateways.length && stack.taps.eds.events >= world.services.length,
-  cfg.timeoutMs * 10,
-  "preload xDS convergence",
-);
+// The preload has converged when every Gateway and Service has reached the
+// xDS client. A contender other than delta-gateway scopes its xDS by proxy,
+// so the single watching client never sees the whole world: there the
+// accepted route statuses mark convergence.
+if (cfg.system !== "dgw") {
+  await stack.waitUntil(
+    () => stack.acceptedRoutes("") >= world.routes.length,
+    cfg.timeoutMs * 10,
+    "preload status convergence",
+  );
+} else {
+  await stack.waitUntil(
+    () => stack.taps.lds.events >= world.gateways.length && stack.taps.eds.events >= world.services.length,
+    cfg.timeoutMs * 10,
+    "preload xDS convergence",
+  );
+}
 await stack.settle(1500, cfg.timeoutMs * 10);
 // A manual bootstrap: the controller (started with --bootstrap manual)
 // ran the preload with the loop open and closes it by itself once its
