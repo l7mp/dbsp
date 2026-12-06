@@ -1,27 +1,20 @@
-// E5 congestion: the reconciliation loop behind a throttled client budget.
+// E5 dead time: single disturbances against a loop with a known dead time.
 //
-// A real controller's writes queue behind its client-side rate limiter and
-// behind a congested apiserver, so the watch confirms each correction
-// LATE: a real, tunable feedback dead time on a real apiserver. run.sh
-// starts the delta-gateway SUT with a reduced --qps budget; after the
-// world converges, this driver tampers a burst of B statuses at once and
-// measures how long the loop takes to heal them all through the throttle.
-//
-// The point of the sweep is the actuation count, not just the latency: the
-// closed loop (Reconciler) keeps the whole outstanding correction U alive
-// until the watch confirms it, so under congestion it keeps trying to
-// re-actuate corrections that are already in flight; the smith loop
-// (SmithPredictor) emits every correction exactly once and silently
-// retires the echoes, however late they arrive  -  no duplicate ever reaches
-// the wire, at any qps. The per-point apiserver request log gives the
-// PATCH counts (phase 5 summarizes them next to this driver's heal times;
-// the SUT and the driver are separate user agents in the log).
+// run.sh places a proxy (../delayproxy) between the controller under test
+// and the API server that delivers every watch event late by a fixed
+// amount, so the controller observes every change, its own writes
+// included, after the dead time; its writes are not delayed, and the
+// driver talks to the API server directly. After the world converges,
+// this driver overwrites the status of one object at a fixed rate, a
+// different object every time, and records how long each status stays
+// wrong. The apiserver request log gives the number of status writes the
+// controller issued per disturbance (deadtime_summary.py): one is
+// exactly-once actuation.
 //
 // Usage:
-//   dbsp congestion.js --system=dgw --mode=reconciler|smith --qps=<label>
-//                      [--trace=multiregion-l4] [--regions=10] [--burst=10]
-//                      [--seed=42] [--handshake=...] [--xds-address=...]
-//                      [--out=results] [--timeout-ms=30000]
+//   dbsp deadtime.js --system=dgw|istio --mode=reconciler|smith
+//                    --dead-ms=<ms> [--window-ms=<ms>] [--rate=5] [--count=150]
+//                    [--trace=multiregion] [--regions=30] [--out=results]
 
 const minimist = require("minimist");
 const fs = require("fs");
@@ -37,8 +30,10 @@ const argv = minimist(process.argv.slice(2), {
     regions: 10,
     system: "dgw",
     mode: "reconciler",
-    burst: 10,
-    qps: 0,
+    rate: 5,
+    count: 150,
+    "dead-ms": 0,
+    "window-ms": 0,
     seed: 42,
     handshake: "/tmp/gw-plant/handshake.json",
     "eg-handshake": "/tmp/eg-serve/handshake.json",
@@ -47,9 +42,8 @@ const argv = minimist(process.argv.slice(2), {
     "timeout-ms": 30000,
     // Bootstrap, as the controller was started: "manual" (default) runs
     // the preload with the loop open and lets the controller close it on
-    // quiet; "auto" runs the loop closed from the first write (the
-    // cold-start measurement). switch-quiet-ms is the controller's switch
-    // period.
+    // quiet; "auto" runs the loop closed from the first write.
+    // switch-quiet-ms is the controller's switch period.
     bootstrap: "manual",
     "switch-quiet-ms": 15000,
   },
@@ -58,8 +52,10 @@ const cfg = {
   trace: argv.trace,
   regions: Number(argv.regions),
   system: argv.system,
-  burst: Number(argv.burst),
-  qps: Number(argv.qps), // label only: run.sh started the SUT with it
+  rate: Number(argv.rate),
+  count: Number(argv.count),
+  deadMs: Number(argv["dead-ms"]),
+  windowMs: Number(argv["window-ms"]),
   seed: Number(argv.seed),
   out: argv.out,
   timeoutMs: Number(argv["timeout-ms"]),
@@ -127,29 +123,25 @@ if (oracle.size < world.gateways.length + world.routes.length) {
 }
 console.log(`converged: oracle=${oracle.size} statused objects`);
 
-function drift() {
-  let d = 0;
-  for (const [key, want] of oracle) {
-    const doc = stack.latest.get(key);
-    if (!doc || dgw.normalizeStatus(doc.status) !== want) {
-      d++;
+// --- The status trace: every watched status event of a tamper target,
+// with its arrival time and whether it matches the oracle. ---
+const trace = new Map();
+for (const tap of [stack.taps.gateway, stack.taps.route]) {
+  subscribe(tap.topic, (entries) => {
+    const at = performance.now();
+    for (const [doc, w] of entries) {
+      const key = dgw.objKey(doc);
+      if (w > 0 && oracle.has(key)) {
+        if (!trace.has(key)) {
+          trace.set(key, []);
+        }
+        trace.get(key).push({ at, ok: dgw.normalizeStatus(doc.status) === oracle.get(key) });
+      }
     }
-  }
-  return d;
+  });
 }
 
-// --- The burst: B distinct targets tampered back to back, then the heal
-// clock runs until every status matches the oracle again. ---
-const targets = [...oracle.keys()];
-for (let i = targets.length - 1; i > 0; i--) {
-  const j = Math.floor(rng() * (i + 1));
-  [targets[i], targets[j]] = [targets[j], targets[i]];
-}
-const picks = targets.slice(0, Math.min(cfg.burst, targets.length));
-
-const t0 = new Date().toISOString();
-const start = performance.now();
-for (const key of picks) {
+function tamper(key) {
   const cur = stack.latest.get(key);
   const doc = {
     kind: cur.kind,
@@ -172,49 +164,81 @@ for (const key of picks) {
   stack.tamperStatus(cur.kind, doc);
 }
 
-// The tamper patches travel through the driver's own (unthrottled)
-// patcher and land asynchronously: drift() is still zero right after
-// issuing them, and the stack's activity clock still points at the
-// preload. First wait for the disturbance to become visible: drift, or
-// the tampered versions themselves (one status event per target), since
-// a loop faster than the watch heals a small burst before any drift is
-// ever observed. This also arms the activity clock. Then confirm the
-// heal: drift must be zero AND stay zero through a quiet window (a
-// mid-burst dip cannot confirm, because the ongoing tamper/heal watch
-// traffic keeps the window open). The heal clock stops at the stack's
-// last watch activity on confirmation  -  the last heal write landing is
-// the last event before the quiet window.
-const events0 = stack.statusEvents;
-await stack.waitUntil(
-  () => drift() > 0 || stack.statusEvents >= events0 + picks.length,
-  cfg.timeoutMs,
-  "tamper visible",
-);
+// healOf returns how long the status of key stayed wrong after the write
+// at t: from the first tampered event to the first matching one after it.
+// Undefined while the status has not been restored.
+function healOf(key, t, until) {
+  const evs = (trace.get(key) || []).filter((e) => e.at >= t && e.at < until);
+  const bad = evs.findIndex((e) => !e.ok);
+  if (bad < 0) {
+    return undefined;
+  }
+  const good = evs.slice(bad + 1).find((e) => e.ok);
+  return good ? good.at - evs[bad].at : undefined;
+}
+
+const targets = [...oracle.keys()];
+for (let i = targets.length - 1; i > 0; i--) {
+  const j = Math.floor(rng() * (i + 1));
+  [targets[i], targets[j]] = [targets[j], targets[i]];
+}
+const sleepMs = (ms) => new Promise((r) => setTimeout(r, Math.max(0, ms)));
+
+// --- The disturbances: one status overwrite every 1/rate seconds on an
+// absolute schedule, cycling through the shuffled targets so that no
+// object is hit again before its previous correction has long settled. ---
+const period = 1000 / cfg.rate;
+const t0 = new Date().toISOString();
+const start = performance.now();
+const hits = [];
+for (let i = 0; i < cfg.count; i++) {
+  const key = targets[i % targets.length];
+  hits.push({ key, at: performance.now() });
+  tamper(key);
+  await sleepMs(start + (i + 1) * period - performance.now());
+}
+const nextHit = (i) => {
+  const j = i + targets.length;
+  return j < hits.length ? hits[j].at : Infinity;
+};
+
+// Wait until every status is restored, then leave time for the writes the
+// controller still has under way to reach the request log.
+const deadline = performance.now() + Math.max(60000, 20 * cfg.deadMs);
 for (;;) {
-  await stack.waitUntil(() => drift() === 0, cfg.timeoutMs * 10, "congestion heal");
-  await stack.settle(1000, cfg.timeoutMs * 10);
-  if (drift() === 0) {
+  if (hits.every((h, i) => healOf(h.key, h.at, nextHit(i)) !== undefined) || performance.now() > deadline) {
     break;
   }
+  await sleepMs(50);
 }
-const healMs = Math.max(0, stack.lastActivity - start);
-// Let the loop's own late echoes land before the point is torn down: any
-// duplicate actuation still in the throttle queue must reach the request
-// log to be counted.
-await stack.settle(2000, cfg.timeoutMs * 10);
+await sleepMs(3000 + 2 * cfg.deadMs + cfg.windowMs);
 const t2 = new Date().toISOString();
 
 if (!fs.existsSync(cfg.out)) {
   fs.mkdirSync(cfg.out);
 }
+const heals = [];
+hits.forEach((h, i) => {
+  const ms = healOf(h.key, h.at, nextHit(i));
+  if (ms !== undefined) {
+    heals.push(ms);
+  }
+  csvAppend(
+    `${cfg.out}/E5-deadtime-heal-${mode}-d${cfg.deadMs}.csv`,
+    ["i", "key", "heal_ms"],
+    [i, h.key, ms === undefined ? -1 : ms.toFixed(1)],
+  );
+});
+heals.sort((a, b) => a - b);
+const q = (p) => (heals.length ? heals[Math.min(heals.length - 1, Math.floor(p * heals.length))].toFixed(1) : "");
 csvAppend(
-  `${cfg.out}/E5-congestion-${mode}.csv`,
-  ["mode", "qps", "regions", "burst", "heal_ms", "t0", "t2", "runtime_errors"],
-  [mode, cfg.qps, cfg.regions, picks.length, healMs.toFixed(0), t0, t2, stack.runtimeErrors],
+  `${cfg.out}/E5-deadtime-points.csv`,
+  ["mode", "dead_ms", "window_ms", "rate", "count", "healed", "median_ms", "p95_ms", "max_ms", "t0", "t2", "runtime_errors"],
+  [mode, cfg.deadMs, cfg.windowMs, cfg.rate, cfg.count, heals.length, q(0.5), q(0.95), q(1), t0, t2, stack.runtimeErrors],
 );
 console.log(
-  `E5 congestion mode=${mode} qps=${cfg.qps} burst=${picks.length}: ` +
-    `heal=${healMs.toFixed(0)}ms runtime_errors=${stack.runtimeErrors}`,
+  `E5 deadtime mode=${mode} dead=${cfg.deadMs}ms: healed=${heals.length}/${cfg.count} ` +
+    `median=${q(0.5)}ms p95=${q(0.95)}ms max=${q(1)}ms runtime_errors=${stack.runtimeErrors}`,
 );
 console.log(`STATS ${JSON.stringify(runtime.stats())}`);
 exit(0);

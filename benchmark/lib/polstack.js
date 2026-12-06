@@ -226,13 +226,6 @@ class PolStack {
     }
   }
 
-  // correctionsPerFlip is the number of constraint statuses one compliance
-  // flip changes: every required-labels constraint and, with the PSS corpus
-  // on, every PSS constraint (a violating pod trips them all).
-  get correctionsPerFlip() {
-    return this.constraints.length + (this.pss ? PSS_KINDS.length : 0);
-  }
-
   constraint(name) {
     return fixtures.constraint(name, {
       labels: ["owner"],
@@ -346,9 +339,13 @@ class PolStack {
   // current state is consulted first: with a fast contender the status can
   // land before the waiter registers (a tap waiter only sees future
   // events), and the recorded arrival time keeps the measurement exact.
-  waitCount(name, count, timeoutMs, label) {
+  // A caller timing a write passes its time as since: only a status that
+  // arrived after it counts, since the latest status can still be the one
+  // from before the write (the tap resolves a waiter before the trace
+  // records the same event).
+  waitCount(name, count, timeoutMs, label, since = 0) {
     const latest = this.latestStatus.get(name);
-    if (latest && latest.totalViolations === count) {
+    if (latest && latest.totalViolations === count && latest.at >= since) {
       return Promise.resolve(latest.at);
     }
     return this.statusTaps.K8sRequiredLabels.waitMatch(
@@ -357,34 +354,6 @@ class PolStack {
       timeoutMs,
       label,
     );
-  }
-
-  // waitCountAll resolves with the arrival time of the status event that
-  // completed the set: every required-labels constraint carrying the given
-  // totalViolations (one flip corrects all P of them). Polled over the
-  // latest status per constraint.
-  async waitCountAll(count, timeoutMs, label) {
-    const names = this.constraints.map((c) => c.metadata.name);
-    const deadline = performance.now() + timeoutMs;
-    for (;;) {
-      let last = 0;
-      let done = true;
-      for (const name of names) {
-        const ev = this.latestStatus.get(name);
-        if (!ev || ev.totalViolations !== count) {
-          done = false;
-          break;
-        }
-        last = Math.max(last, ev.at);
-      }
-      if (done) {
-        return last;
-      }
-      if (performance.now() > deadline) {
-        throw new Error(`${label}: not every constraint reached ${count} within ${timeoutMs}ms`);
-      }
-      await sleep(20);
-    }
   }
 }
 

@@ -3,15 +3,16 @@
 #   make build     build the dbsp CLI the benchmarks run on (js/bin/dbsp)
 #   make prep      one-shot provisioning: build dbsp, download the envtest
 #                  control-plane binaries, clone+build every contender
-#                  (envoy-gateway serve binary, istiod, gatekeeper) and the
-#                  plant launcher  -  run once per machine, then make full
-#   make all       run E1, E2, E3, E5, E6 with the current profile
-#                  (SCALE=fast default; the former macro E3/E4 were folded
-#                  into E5; E3 now holds the synthetic dead-time study)
+#                  (envoy-gateway serve binary, istiod, gatekeeper), the
+#                  plant launcher and the delay proxy  -  run once per
+#                  machine, then make full
+#   make all       run E1, E2, E5, E6 with the current profile
+#                  (SCALE=fast default)
 #   make full      paper-sized run (SCALE=full; hours, use a server)
-#   make e1..e6    run a single experiment (e5 includes the envoy-gateway
-#                  points; EG=no skips them if the EG clone is unavailable;
-#                  e5 and e6 need make envtest, e6 also make gk)
+#   make e<N>      run a single experiment, N in 1, 2, 5, 6 (e5 includes
+#                  the envoy-gateway points; EG=no skips them if the EG
+#                  clone is unavailable; e5 and e6 need make envtest, e6
+#                  also make gk)
 #   make envtest   download the k8s control-plane binaries (etcd,
 #                  kube-apiserver) that the E5 and E6 plants boot on; once
 #                  per machine
@@ -85,7 +86,7 @@ GK_CACHE := $(CURDIR)/.cache/gatekeeper
 GK_BIN  ?= $(GK_CACHE)/bin/gatekeeper
 export SCALE RENDER EG EG_ROOT ISTIO ISTIO_ROOT ISTIO_BIN GK_ROOT=$(GK_CACHE) GK_BIN
 
-DIRS := E1-scaling E2-robustness E3-deadtime E5-macro E6-policy-audit
+DIRS := E1-scaling E2-robustness E5-macro E6-policy-audit
 
 # Benchmarks must not share the machine (E5 uses fixed xDS ports and one
 # envtest per point), so the experiments always run sequentially, in
@@ -96,7 +97,7 @@ LOCALBIN := $(CURDIR)/bin
 SETUP_ENVTEST := $(LOCALBIN)/setup-envtest
 ENVTEST_K8S_VERSION ?= 1.31.0
 
-.PHONY: help build prep all full e1 e2 e3 e5 e6 envtest eg istio gk render
+.PHONY: help build prep all full e1 e2 e5 e6 envtest eg istio gk render
 
 help:
 	@awk 'NR>1 { if (!/^#/) exit; sub(/^# ?/,""); print }' Makefile
@@ -108,11 +109,12 @@ build:
 # never pauses to download or compile.
 prep: build envtest eg istio gk
 	cd plant && GOWORK=off go build -o plant .
+	cd delayproxy && GOWORK=off go build -o delayproxy .
 	cd "$(EG_CACHE)" && GOWORK=off go test -c -tags benchmark \
 		-o benchmarks/delta/delta.test ./benchmarks/delta
 	@echo "all benchmark artifacts ready; run make all / make full"
 
-all: e1 e2 e3 e5 e6
+all: e1 e2 e5 e6
 
 full:
 	$(MAKE) all SCALE=full
@@ -120,7 +122,6 @@ full:
 # Each experiment rebuilds dbsp first (a no-op when it is up to date).
 e1: build ; ./E1-scaling/run.sh
 e2: build ; ./E2-robustness/run.sh
-e3: build ; ./E3-deadtime/run.sh
 e5: build ; ./E5-macro/run.sh
 e6: build ; ./E6-policy-audit/run.sh
 

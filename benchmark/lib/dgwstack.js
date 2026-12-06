@@ -3,7 +3,7 @@
 // xDS targets) hosted entirely in-process, with the Gateway API objects
 // as view resources behind the embedded API server and the connector's
 // delta-ADS client as the instrumented data plane. Shared by the E5
-// macro benchmark's embedded phases (ablation.js, probe.js).
+// macro benchmark's embedded probe (probe.js).
 
 const { OPERATOR, TOPICS } = require("../../apps/dgateway/lib/config.js");
 const { buildOperatorSpec } = require("../../apps/dgateway/lib/pipeline.js");

@@ -41,13 +41,11 @@ as the stock `pilot-discovery` binary (`make istio`) with
 `--kubeconfig`, alpha Gateway API kinds on and manual-deployment
 gateways (the driver provisions each gateway's workload and its clients
 impersonate the gateway proxies - see `../lib/k8sstack.js`).
-A `/proc` sampler and the apiserver request-audit log price each
-contender with the same instruments (CPU, RSS, API load by user agent).
+The apiserver request-audit log attributes every API request to its
+author by user agent.
 
-This experiment absorbed E3 and E4 (2026-07-16): the corner cases and
-the embedded-stack ablation come from E3, the status-tampering
-disturbance benchmark from E4. E1/E2 keep everything the artificial
-in-process setup can answer; E5 is everything real.
+E1/E2 keep everything the artificial in-process setup can answer; E5 is
+everything real.
 
 ## Workloads
 
@@ -64,22 +62,22 @@ Trace-shaped worlds from `lib/traces.js` (deterministic, seeded):
 
 Phases in `run.sh`:
 
+0. **Cold start** (`bench.js`, `--bootstrap auto`) - the preload with
+   the loop closed from the first write, up each mode's wall.
 1. **Convergence grid** (`bench.js`) - per-changeset write->xds and
-   write->status latency plus cold-start preload, per trace ×
-   architecture × scale.
-2. **Disturbance rejection** (`disturb.js`, from E4) - out-of-band
-   status tampering through the status subresource; drift vs. an oracle
-   and burst-MTTR, per architecture (does envoy-gateway ever heal?).
-3. **Corners** (`corner.js`, from E3) - mega-vhost (1 gateway × K
-   routes), endpoint-heavy (E endpoints per backend), and saturation
-   (endpoint churn at RATE events/s: the knee is the sustainable churn
-   limit), both systems on the same plant.
-4. **Embedded ablation + fan-out + storm** (`ablation.js`) - the same
-   controller hosted in-process on the embedded API server: the delta
-   against phase 1 prices the real Kubernetes API path. The xDS
-   fan-out (C clients) and reconnect-storm scenarios live here too
-   (the API plant is not in their measured path). `probe.js` is the
-   cold-start diagnostic on this stack.
+   write->status latency plus the preload, per trace × architecture ×
+   scale.
+2. **Disturbance rejection** (`disturb.js`) - out-of-band status
+   tampering through the status subresource; drift vs. an oracle and
+   the time each object stays wrong, per architecture (does
+   envoy-gateway ever heal?).
+3. **Dead time** (`deadtime.js`) - single disturbances against a loop
+   whose watch is delayed by `../delayproxy`; status writes per
+   disturbance against the dead time, from the reconciler up the smith
+   windows.
+
+`probe.js` is the cold-start diagnostic of the controller hosted
+in-process on the embedded API server (the smoke point of `make render`).
 
 ## Run
 
@@ -122,31 +120,26 @@ aliases.
 `--reps`, `--seed`, `--handshake`, `--eg-handshake`, `--xds-address`,
 `--timeout-ms`, `--out`.
 
-`disturb.js` adds `--rounds`, `--noise` (tamperings/round, Poisson),
-`--burst` (B tamperings at round T/2, measures MTTR).
+`disturb.js` adds `--rounds`, `--noise` (tamperings/round, Poisson).
 
-`congestion.js` (phase 2c): the SUT runs with a reduced `--qps` client
-budget (real feedback dead time on a real apiserver); a burst of B
-tamperings measures heal time for reconciler vs smith, and
-`congestion_summary.py` joins each point with the PATCH counts from the
-request log (SUT vs driver split by user agent).
-
-`corner.js`: `--case mega-vhost|endpoint-heavy|saturation` with
-`--routes K` / `--endpoints E` / `--rate`,`--duration`,`--gateways`.
-
-`ablation.js`: the in-process flags (`--api-port`, `--xds-port`) plus
-`--clients C` (fan-out) and `--storm` `--stagger-ms`.
+`deadtime.js` (phase 3): the SUT reaches the API server through
+`../delayproxy`, which delivers every watch event `--dead-ms` late and
+passes everything else through, so the loop has a known dead time and no
+other limit. One status is tampered every `1/--rate` seconds, a different
+object each time (`--count` in total); the driver records how long each
+status stays wrong, and `deadtime_summary.py` joins each point with the
+contender's status writes from the request log (writes per disturbance).
 
 ## Outputs
 
 - `results/E5-<trace>-<arch>-<changeset>.csv` - grid: xds/status
   median+p95, preload; `<arch>` ∈ reconciler/open/sotw/smith/eg/istio.
 - `results/E5-preload-<arch>.csv` - cold start vs. scale.
-- `results/E5-disturb-{steady,burst}.csv` + per-round traces - drift
-  and MTTR per architecture.
-- `results/corner-{megavhost,endpointheavy,saturation}-<arch>.csv`.
-- `results/E5-ablation-*.csv` - embedded-stack grid (API-path price).
-- `results/E5-fanout-endpoint-update.csv`, `results/E5-storm-*.csv`.
-- `results/proc.csv` + `results/requests-<point>.log` - the price
-  instruments.
+- `results/E5-disturb-steady.csv` + per-round traces - drift per
+  architecture; `results/E5-heal-cdf-*.csv` - the time an object stays
+  wrong.
+- `results/E5-deadtime.csv` - status writes per disturbance against the
+  dead time.
+- `results/requests-<point>.log` - the apiserver request-audit log of
+  each point.
 - `results.org` -> `results.pdf` + `results-*.png` via `../render.sh`.

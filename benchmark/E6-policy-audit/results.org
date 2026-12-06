@@ -79,51 +79,6 @@ recovers it; the delta engine detects every one.
 \end{center}
 #+end_export
 
-** W4 - policy rollout
-
-One new constraint over the converged inventory: everyone pays O(N)
-evaluations; the constants and the queueing differ.
-
-#+begin_export latex
-\begin{center}
-\begin{tikzpicture}
-\begin{axis}[width=.85\textwidth, height=.5\textwidth,
-    xlabel={inventory size N [pods]}, ylabel={rollout latency [ms]},
-    ymode=log, grid=major, legend pos=north west, legend style={font=\small}]
-\addplot+ [thick, mark=*] table [x=n, y=median_ms, col sep=comma] {results/e6-w4-dpolicy.csv};
-\addlegendentry{$\Delta$-policy}
-\addplot+ [thick, mark=o] table [x=n, y=median_ms, col sep=comma] {results/e6-w4-dpolicy-smith.csv};
-\addlegendentry{dpolicy-smith}
-\addplot+ [thick, mark=square*] table [x=n, y=median_ms, col sep=comma] {results/e6-w4-gk.csv};
-\addlegendentry{gatekeeper}
-\end{axis}
-\end{tikzpicture}
-\end{center}
-#+end_export
-
-** W5 - churn storm
-
-A violation ramp at a fixed event rate; per-event lag from the
-status-count crossings. The periodic scanner's lag is the sawtooth
-distance to the next cycle boundary; the delta engine tracks the ramp.
-
-#+begin_export latex
-\begin{center}
-\begin{tikzpicture}
-\begin{axis}[width=.85\textwidth, height=.5\textwidth,
-    xlabel={event index}, ylabel={detection lag [ms]},
-    ymode=log, grid=major, legend pos=north east, legend style={font=\small}]
-\addplot+ [thick, mark=*] table [x=event, y=lag_ms, col sep=comma] {results/e6-w5-dpolicy.csv};
-\addlegendentry{$\Delta$-policy}
-\addplot+ [thick, mark=o] table [x=event, y=lag_ms, col sep=comma] {results/e6-w5-dpolicy-smith.csv};
-\addlegendentry{dpolicy-smith}
-\addplot+ [thick, mark=square*] table [x=event, y=lag_ms, col sep=comma] {results/e6-w5-gk.csv};
-\addlegendentry{gatekeeper}
-\end{axis}
-\end{tikzpicture}
-\end{center}
-#+end_export
-
 ** W2 - the cost of an idle cluster
 
 No churn for the window; nothing to audit. The periodic scanner pays

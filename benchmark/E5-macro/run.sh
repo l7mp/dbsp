@@ -4,9 +4,8 @@
 # OUT OF PROCESS against a fresh shared envtest plant (kube-apiserver +
 # etcd) per grid point, driven and measured by the same driver: k8s writes
 # through the plant kubeconfig, statuses watched back from the plant, xDS
-# tapped with our delta-ADS clients at the contender's server. A /proc
-# sampler and the apiserver request-audit log price each contender with
-# the same instruments.
+# tapped with our delta-ADS clients at the contender's server. The
+# apiserver request-audit log counts the writes of each contender.
 #
 #   ./run.sh            fast profile (laptop)
 #   SCALE=full ./run.sh paper profile (server)
@@ -15,8 +14,8 @@
 #   KEEP_RESULTS=yes    keep results/ (partial re-runs: delete the files
 #                       being re-measured first, or their rows duplicate)
 #
-# Phases: 1 convergence grid, 2 disturbance rejection, 3 corners,
-# 4 embedded ablation + fan-out + storm, 5 derived tables + render.
+# Phases: 0 cold start, 1 convergence grid, 2 disturbance rejection,
+# 3 dead time, 4 derived tables + render.
 set -eu
 cd "$(dirname "$0")"
 
@@ -50,16 +49,12 @@ if [ "$SCALE" = full ]; then
     # window of K seconds absorbs bursts of up to K x 50 qps commands
     # silently. The window is the anti-windup lever, so the grid carries
     # one line per window.
-    # SMITH_K_DEFAULT is the window every non-grid smith point (disturb
-    # noise, corners, ablation) runs with.
+    # SMITH_K_DEFAULT is the window of the smith points of the grid and
+    # the cold start.
     SMITH_KS="${SMITH_KS:-1 2 3 5 10}"
     SMITH_K_DEFAULT="${SMITH_K_DEFAULT:-10}"
-    DISTURB_R="${DISTURB_R:-30}" ROUNDS="${ROUNDS:-300}" NOISES="${NOISES:-0.1 0.3 1}" BURST="${BURST:-20}"
-    KS="${KS:-100 500 2000}" ES="${ES:-50 200 1000}" SAT_RATES="${SAT_RATES:-5 20 50 100}"
-    SAT_DUR="${SAT_DUR:-60}" SAT_M="${SAT_M:-30}"
-    AMP_NS="${AMP_NS:-200 1000 3000}" AMP_RATE="${AMP_RATE:-20}" AMP_DUR="${AMP_DUR:-30}"
-    CONG_QPS="${CONG_QPS:-5}" CONG_BURST="${CONG_BURST:-20}"
-    CLIENTS="${CLIENTS:-10 50 200 700}" FANOUT_R="${FANOUT_R:-73}" ABL_R="${ABL_R:-73}"
+    DISTURB_R="${DISTURB_R:-30}" ROUNDS="${ROUNDS:-300}" NOISES="${NOISES:-0.1 0.3 1}"
+    DEADS="${DEADS:-0 250 500 1000 2000}" DEAD_KS="${DEAD_KS:-1 2 5}" DEAD_COUNT="${DEAD_COUNT:-150}"
     TIMEOUT="${TIMEOUT:-1800000}" RUN_TIMEOUT="${RUN_TIMEOUT:-10800}"
 else
     RS_L4="${RS_L4:-5 18 73}"
@@ -69,12 +64,8 @@ else
     RS_ISTIO="${RS_ISTIO:-5 18}"
     RS_COLD="${RS_COLD:-5 18}"
     REPS="${REPS:-8}" REPS_SOTW="${REPS_SOTW:-3}" REPS_EG="${REPS_EG:-5}"
-    DISTURB_R="${DISTURB_R:-10}" ROUNDS="${ROUNDS:-50}" NOISES="${NOISES:-0.3}" BURST="${BURST:-10}"
-    KS="${KS:-100 500}" ES="${ES:-50 200}" SAT_RATES="${SAT_RATES:-2 10}"
-    SAT_DUR="${SAT_DUR:-20}" SAT_M="${SAT_M:-10}"
-    AMP_NS="${AMP_NS:-50 200}" AMP_RATE="${AMP_RATE:-5}" AMP_DUR="${AMP_DUR:-10}"
-    CONG_QPS="${CONG_QPS:-5}" CONG_BURST="${CONG_BURST:-10}"
-    CLIENTS="${CLIENTS:-5 20 50}" FANOUT_R="${FANOUT_R:-18}" ABL_R="${ABL_R:-18}"
+    DISTURB_R="${DISTURB_R:-10}" ROUNDS="${ROUNDS:-50}" NOISES="${NOISES:-0.3}"
+    DEADS="${DEADS:-0 500}" DEAD_KS="${DEAD_KS:-1 3}" DEAD_COUNT="${DEAD_COUNT:-30}"
     TIMEOUT="${TIMEOUT:-120000}" RUN_TIMEOUT="${RUN_TIMEOUT:-1800}"
     SMITH_KS="${SMITH_KS:-1 3}"
     SMITH_K_DEFAULT="${SMITH_K_DEFAULT:-2}"
@@ -93,19 +84,25 @@ SHOP="${SHOP:-no}"
 # connector (every emitted change is a write; the paper's actuator) unless
 # SUT_PLAIN_K8S is empty, which leaves the production default (re-emissions
 # composed into one write per object and absorbed once written). smith is
-# the dual-rate Smith: SMITH_KS is the window ladder of the disturbance and
-# congestion phases (seconds), SMITH_K_DEFAULT the window everywhere else.
+# the dual-rate Smith: SMITH_KS is the window ladder of the disturbance
+# phase (seconds), SMITH_K_DEFAULT the window of the grid and the cold start.
 SUT_PLAIN_K8S="${SUT_PLAIN_K8S-yes}"
-# The dgw contenders' client budget during the disturbance and congestion
-# phases: client-go's default 5 QPS with an equal burst, the realistic
-# regime where dead time is seconds (the grid and the cold start keep the
-# operator-scale default).
+# The dgw contenders' client budget during the disturbance phase:
+# client-go's default 5 QPS with an equal burst (the grid and the cold
+# start keep the operator-scale default).
 DISTURB_QPS="${DISTURB_QPS:-5}"
 DISTURB_BURST="${DISTURB_BURST:-$DISTURB_QPS}"
 # A cold-start point runs to COLD_TIMEOUT seconds of wall clock; the first
-# size that does not finish is the mode's wall. CORNERS=no skips phase 3.
+# size that does not finish is the mode's wall.
+# The dead-time phase: DEADS is the ladder of the watch delay (ms), DEAD_KS
+# the smith windows (seconds), DEAD_COUNT disturbances per point at
+# DEAD_RATE per second, the contenders at DEAD_QPS so that the client
+# budget adds no delay of its own. The disturbances cycle through the
+# statused objects, so an object is hit again after (2 x DISTURB_R) /
+# DEAD_RATE seconds: keep that above the largest window plus dead time.
+DEAD_RATE="${DEAD_RATE:-5}"
+DEAD_QPS="${DEAD_QPS:-1000}"
 COLD_TIMEOUT="${COLD_TIMEOUT:-$RUN_TIMEOUT}"
-CORNERS="${CORNERS:-yes}"
 note() { echo "[$(date +%H:%M:%S)] $*" | tee -a "$PROGRESS"; }
 
 if [ "${KEEP_RESULTS:-no}" != yes ]; then
@@ -116,6 +113,7 @@ mkdir -p results
 
 # --- Provisioning: the plant launcher, the EG clone + serve binary. ---
 [ -x "$HARNESS" ] || (cd ../plant && GOWORK=off go build -o plant .)
+[ -x ../delayproxy/delayproxy ] || (cd ../delayproxy && GOWORK=off go build -o delayproxy .)
 export KUBEBUILDER_ASSETS="${KUBEBUILDER_ASSETS:-$(ls -d "$HOME"/.local/share/kubebuilder-envtest/k8s/*-linux-amd64 | sort -V | tail -1)}"
 EG_BIN="$EG_ROOT/benchmarks/delta/delta.test"
 if [ "$EG" = yes ]; then
@@ -137,14 +135,14 @@ if [ "$ISTIO" = yes ] && [ ! -x "$ISTIO_BIN" ]; then
 fi
 
 # --- Plant / SUT lifecycle. Every grid point gets a fresh plant. ---
-PLANT_PID="" SUT_PID="" SAMPLER_PID=""
+PLANT_PID="" SUT_PID="" PROXY_PID=""
 XDS_SEQ=0
 
 cleanup() {
     touch $PLANT_DIR/stop $EG_SERVE_DIR/stop 2>/dev/null || true
     pkill -x pilot-discovery 2>/dev/null || true
-    [ -n "$SAMPLER_PID" ] && kill "$SAMPLER_PID" 2>/dev/null || true
     [ -n "$SUT_PID" ] && kill "$SUT_PID" 2>/dev/null || true
+    [ -n "$PROXY_PID" ] && kill "$PROXY_PID" 2>/dev/null || true
     sleep 2
     [ -n "$PLANT_PID" ] && kill "$PLANT_PID" 2>/dev/null || true
     pkill -x delta.test 2>/dev/null || true
@@ -154,21 +152,9 @@ cleanup() {
     # A hard-killed control plane leaves its etcd data dir behind
     # (~130 MB per plant  -  a full sweep exhausts /tmp without this).
     rm -rf /tmp/k8s_test_framework_* 2>/dev/null || true
-    PLANT_PID="" SUT_PID="" SAMPLER_PID=""
+    PLANT_PID="" SUT_PID="" PROXY_PID=""
 }
 trap cleanup EXIT
-
-# sampler <label> <pid>: one CSV line per second with the contender's
-# cumulative CPU ticks (utime+stime) and RSS pages from /proc.
-sampler() {
-    local label=$1 pid=$2
-    while kill -0 "$pid" 2>/dev/null; do
-        awk -v l="$label" -v p="$pid" -v t="$(date +%s%3N)" \
-            '{print t "," l "," p "," $14+$15 "," $24}' "/proc/$pid/stat" \
-            >> results/proc.csv 2>/dev/null || true
-        sleep 1
-    done
-}
 
 boot_plant() {
     local sysmode=$1 label=$2
@@ -186,7 +172,7 @@ boot_plant() {
 }
 
 # start_sut <sysmode> <label>: spawn the contender against the plant.
-# Sets SUT_PID (the /proc sampling target) and XDS_PORT/XDS_ADDR.
+# Sets SUT_PID and XDS_PORT/XDS_ADDR.
 # switch_quiet is the switch period of a point, in ms: two windows, at
 # least 15 s; the controller and the driver both take it.
 switch_quiet() {
@@ -200,9 +186,39 @@ start_sut() {
     XDS_SEQ=$((XDS_SEQ + 1))
     XDS_PORT=$((19000 + XDS_SEQ % 500))
     XDS_ADDR="127.0.0.1:$XDS_PORT"
+    # A point with DEAD_MS set runs the contender behind the delay proxy:
+    # every watch event reaches it DEAD_MS late, everything else passes
+    # through untouched. The proxy holds the plant credentials, so the
+    # contender's kubeconfig carries none.
+    local kubeconfig=$PLANT_DIR/kubeconfig
+    if [ -n "${DEAD_MS:-}" ]; then
+        local proxy_port=$((20000 + XDS_SEQ % 500))
+        ../delayproxy/delayproxy -listen "127.0.0.1:$proxy_port" -kubeconfig $PLANT_DIR/kubeconfig \
+            -delay "${DEAD_MS}ms" > "/tmp/e5-proxy-$label.log" 2>&1 &
+        PROXY_PID=$!
+        kubeconfig=$PLANT_DIR/kubeconfig-sut
+        cat > $kubeconfig <<EOF
+apiVersion: v1
+kind: Config
+clusters:
+- cluster:
+    server: http://127.0.0.1:$proxy_port
+  name: plant
+contexts:
+- context:
+    cluster: plant
+    user: plant
+  name: plant
+current-context: plant
+users:
+- name: plant
+  user: {}
+EOF
+        sleep 0.5
+    fi
     if [ "$sysmode" = eg ]; then
-        # exec keeps $! pointing at delta.test itself (the sampler's and
-        # kill's target), not an intermediate subshell.
+        # exec keeps $! pointing at delta.test itself (the kill's
+        # target), not an intermediate subshell.
         (cd "$EG_ROOT/benchmarks/delta" && \
             EG_SERVE_DIR=$EG_SERVE_DIR EG_KUBECONFIG=$PLANT_DIR/kubeconfig \
             exec ./delta.test -test.run TestServe -test.timeout 6h) \
@@ -221,23 +237,23 @@ start_sut() {
         # the as-deployed floor). Ports: xDS-over-gRPC on 15010
         # (plaintext), readiness on 8080.
         printf 'defaultProviders:\n  metrics: []\n' > /tmp/e5-meshconfig.yaml
-        env KUBECONFIG=$PLANT_DIR/kubeconfig \
+        env KUBECONFIG=$kubeconfig \
             PILOT_ENABLE_ALPHA_GATEWAY_API=true \
             PILOT_ENABLE_GATEWAY_API_DEPLOYMENT_CONTROLLER=false \
             VALIDATION_WEBHOOK_CONFIG_NAME= INJECTION_WEBHOOK_CONFIG_NAME= \
             CLUSTER_ID=Kubernetes \
             PILOT_DEBOUNCE_AFTER="${ISTIO_DEBOUNCE:-0ms}" \
             PILOT_DEBOUNCE_MAX="${ISTIO_DEBOUNCE_MAX:-0ms}" \
-            "$ISTIO_BIN" discovery --kubeconfig $PLANT_DIR/kubeconfig \
+            "$ISTIO_BIN" discovery --kubeconfig $kubeconfig \
             --meshConfig /tmp/e5-meshconfig.yaml \
             ${SUT_QPS:+--kubernetesApiQPS "$SUT_QPS"} ${SUT_BURST:+--kubernetesApiBurst "$SUT_BURST"} \
             > "/tmp/e5-istiod-$label.log" 2>&1 &
         SUT_PID=$!
         XDS_ADDR="127.0.0.1:15010"
-        for i in $(seq 1 60); do curl -fs 127.0.0.1:8080/ready >/dev/null 2>&1 && break; sleep 1; done
+        for i in $(seq 1 300); do curl -fs 127.0.0.1:8080/ready >/dev/null 2>&1 && break; sleep 1; done
         curl -fs 127.0.0.1:8080/ready >/dev/null 2>&1 || { note "istiod failed, see /tmp/e5-istiod-$label.log"; return 1; }
     else
-        KUBECONFIG=$PLANT_DIR/kubeconfig $DBSP ../../apps/dgateway/index.js controller \
+        KUBECONFIG=$kubeconfig $DBSP ../../apps/dgateway/index.js controller \
             --mode "$sysmode" --xds-address "$XDS_ADDR" \
             ${SUT_QPS:+--qps "$SUT_QPS"} ${SUT_BURST:+--burst "$SUT_BURST"} ${SUT_SMITH_K:+--smith-window "$((SUT_SMITH_K * 1000))"} \
             ${SUT_TICK:+--tick-period "$SUT_TICK"} \
@@ -245,9 +261,10 @@ start_sut() {
             > "/tmp/e5-dgw-$label.log" 2>&1 &
         SUT_PID=$!
         sleep 2
+        # Behind the delay proxy the controller lists late: wait for its
+        # xDS server before the driver connects.
+        for i in $(seq 1 300); do (exec 3<>"/dev/tcp/127.0.0.1/$XDS_PORT") 2>/dev/null && break; sleep 1; done
     fi
-    sampler "$label" "$SUT_PID" &
-    SAMPLER_PID=$!
 }
 
 # point <script> <sysmode> <label> <driver args...>: one grid point on a
@@ -267,9 +284,9 @@ point() {
     timeout -k 30 "$RUN_TIMEOUT" "$DBSP" "$script" \
         --system="$system" --mode="$sysmode" --timeout-ms="$TIMEOUT" \
         --handshake=$PLANT_DIR/handshake.json --eg-handshake=$EG_SERVE_DIR/handshake.json \
-        --xds-address="$XDS_ADDR" --sut-pid="$SUT_PID" \
+        --xds-address="$XDS_ADDR" \
         --switch-quiet-ms="$quiet" --bootstrap="$SUT_BOOTSTRAP" "$@" 2>&1 |
-        grep -iE "E5 |CORNER |preload:|bootstrap:|converged|STATS |RUNTIME ERROR|error" | grep -v "channel full" | tee -a "$PROGRESS"
+        grep -iE "E5 |preload:|bootstrap:|converged|STATS |RUNTIME ERROR|error" | grep -v "channel full" | tee -a "$PROGRESS"
     local rc=${PIPESTATUS[0]}
     cp $PLANT_DIR/apiserver-requests.log "results/requests-$label.log" 2>/dev/null || true
     cleanup
@@ -383,8 +400,6 @@ disturb_points() {
         SUT_QPS=$DISTURB_QPS SUT_BURST=$DISTURB_BURST SUT_SMITH_K=$k point disturb.js "$sysmode" "disturb-${variant:-$sysmode}-l$l" \
             --trace=multiregion --regions="$DISTURB_R" --rounds="$ROUNDS" --noise="$l" ${variant:+--variant="$variant"} || true
     done
-    SUT_QPS=$DISTURB_QPS SUT_BURST=$DISTURB_BURST SUT_SMITH_K=$k point disturb.js "$sysmode" "disturb-${variant:-$sysmode}-burst" \
-        --trace=multiregion --regions="$DISTURB_R" --rounds="$ROUNDS" --burst="$BURST" ${variant:+--variant="$variant"} || true
 }
 for m in $DISTURB_MODES; do
     disturb_points "$m" "" ""
@@ -393,101 +408,27 @@ for K in $SMITH_KS; do
     disturb_points smith "$K" "k$K"
 done
 
-# --- Phase 2c: congestion, the ladder's direct measure: a burst of
-# tamperings behind the realistic budget, actuations per fix and heal time
-# against the window, from the reconciler (K = 0) up SMITH_KS; phase 5
-# counts each point's PATCH requests from the request-audit log. ---
-note "=== phase 2c: congestion (windows: 0 $SMITH_KS; qps: $CONG_QPS) ==="
-for q in $CONG_QPS; do
-    for K in 0 $SMITH_KS; do
-        if [ "$K" = 0 ]; then
-            SUT_QPS=$q SUT_BURST=$q point congestion.js reconciler "cong-reconciler-q$q" --trace=multiregion \
-                --regions="$DISTURB_R" --burst="$CONG_BURST" --qps="$q" || true
-        else
-            SUT_QPS=$q SUT_BURST=$q SUT_SMITH_K=$K point congestion.js smith "cong-smith-k$K-q$q" --variant="k$K" \
-                --trace=multiregion --regions="$DISTURB_R" --burst="$CONG_BURST" --qps="$q" || true
-        fi
+# --- Phase 3: dead time. Single disturbances at a fixed rate against a
+# loop whose watch is delayed by the proxy, from the reconciler up the
+# DEAD_KS windows; phase 4 counts each point's status writes from the
+# request-audit log (writes per disturbance: one is exactly-once
+# actuation). envoy-gateway has no point: it corrects no disturbance. ---
+note "=== phase 3: dead time (dead times: $DEADS ms; windows: 0 $DEAD_KS; $DEAD_RATE disturbances/s) ==="
+dead_point() {
+    local sysmode=$1 k=$2 variant=$3 D
+    for D in $DEADS; do
+        DEAD_MS=$D SUT_QPS=$DEAD_QPS SUT_BURST=$DEAD_QPS SUT_SMITH_K=$k point deadtime.js "$sysmode" "dt-${variant:+smith-}${variant:-$sysmode}-d$D" \
+            --trace=multiregion --regions="$DISTURB_R" --dead-ms="$D" --window-ms=$((${k:-0} * 1000)) \
+            --rate="$DEAD_RATE" --count="$DEAD_COUNT" ${variant:+--variant="$variant"} || true
     done
-    # istiod behind the same client budget: the contender whose status
-    # writer reconciles against the live status.
-    if [ "$ISTIO" = yes ]; then
-        SUT_QPS=$q SUT_BURST=$q point congestion.js istio "cong-istio-q$q" --trace=multiregion \
-            --regions="$DISTURB_R" --burst="$CONG_BURST" --qps="$q" || true
-    fi
-done
-
-# --- Phase 3: corners (mega-vhost, endpoint-heavy, saturation). smith
-# rides along at the default window so dgw keeps data where the plain
-# reconciler storms out; each ascending list aborts at its wall. ---
-CORNER_MODES="${CORNER_MODES:-reconciler smith}"
-[ "$EG" = yes ] && CORNER_MODES="$CORNER_MODES eg"
-[ "$ISTIO" = yes ] && CORNER_MODES="$CORNER_MODES istio"
-if [ "$CORNERS" = yes ]; then
-note "=== phase 3: corners (modes: $CORNER_MODES) ==="
-for m in $CORNER_MODES; do
-    reps=$REPS
-    [ "$m" = sotw ] && reps=$REPS_SOTW
-    cfail=""
-    for k in $KS; do
-        if [ -n "$cfail" ]; then dnf mega-vhost "$m" 1 "$k" skipped; continue; fi
-        point corner.js "$m" "mega-$m-k$k" --case=mega-vhost --routes="$k" --reps="$reps" ||
-            { dnf mega-vhost "$m" 1 "$k" timeout; cfail=1; }
-    done
-    cfail=""
-    for e in $ES; do
-        if [ -n "$cfail" ]; then dnf endpoint-heavy "$m" 1 "$e" skipped; continue; fi
-        point corner.js "$m" "heavy-$m-e$e" --case=endpoint-heavy --endpoints="$e" --reps="$reps" ||
-            { dnf endpoint-heavy "$m" 1 "$e" timeout; cfail=1; }
-    done
-    cfail=""
-    for rate in $SAT_RATES; do
-        if [ -n "$cfail" ]; then dnf saturation "$m" 1 "$rate" skipped; continue; fi
-        point corner.js "$m" "sat-$m-rate$rate" --case=saturation --rate="$rate" \
-            --duration="$SAT_DUR" --gateways="$SAT_M" ||
-            { dnf saturation "$m" 1 "$rate" timeout; cfail=1; }
-    done
-    for churn in annotation label; do
-        cfail=""
-        for n in $AMP_NS; do
-            if [ -n "$cfail" ]; then dnf "amp-$churn" "$m" 1 "$n" skipped; continue; fi
-            point corner.js "$m" "amp-$churn-$m-n$n" --case=amplification --routes="$n" \
-                --churn="$churn" --rate="$AMP_RATE" --duration="$AMP_DUR" --reps=5 ||
-                { dnf "amp-$churn" "$m" 1 "$n" timeout; cfail=1; }
-        done
-    done
-done
-fi
-
-# --- Phase 4: embedded ablation (no plant: the in-process controller on
-# the embedded API server prices the real API path by contrast), plus the
-# xDS fan-out and reconnect-storm scenarios that live on the same stack. ---
-# ABLATION=yes runs the embedded ablation, fan-out and storm scenarios.
-if [ "${ABLATION:-no}" = yes ]; then
-note "=== phase 4: embedded ablation + fan-out + storm ==="
-PORT_SEQ=0
-run_abl() {
-    PORT_SEQ=$((PORT_SEQ + 1))
-    echo ">>> ablation $*" | tee -a "$PROGRESS"
-    timeout -k 30 "$RUN_TIMEOUT" "$DBSP" ablation.js --timeout-ms="$TIMEOUT" \
-        --api-port=$((18500 + PORT_SEQ)) --xds-port=$((19700 + PORT_SEQ)) "$@" 2>&1 |
-        grep -iE "E5 |preload:|STATS |RUNTIME ERROR|error" | grep -v "channel full" | tee -a "$PROGRESS" || true
-    sleep 1
 }
-for m in reconciler open smith; do
-    reps=$REPS
-    [ "$m" = sotw ] && reps=$REPS_SOTW
-    run_abl --trace=multiregion --regions="$ABL_R" --mode="$m" --reps="$reps"
+dead_point reconciler "" ""
+for K in $DEAD_KS; do
+    dead_point smith "$K" "k$K"
 done
-for c in $CLIENTS; do
-    run_abl --trace=multiregion --regions="$FANOUT_R" --mode=reconciler --reps="$REPS" --clients="$c"
-done
-for c in $CLIENTS; do
-    run_abl --trace=multiregion --regions="$FANOUT_R" --storm --clients="$c"
-    run_abl --trace=multiregion --regions="$FANOUT_R" --storm --clients="$c" --stagger-ms=50
-done
-fi
+[ "$ISTIO" = yes ] && dead_point istio "" ""
 
-# --- Phase 5: derived chart tables. ---
+# --- Phase 4: derived chart tables. ---
 # Preload (cold start): per architecture (smith window variants included)
 # from the region-add CSVs (regions, preload_ms).
 for f in results/E5-multiregion-*-region-add.csv; do
@@ -513,23 +454,12 @@ if [ ! -f results/E5-DNF.csv ]; then
     echo "context,mode,k,scale,outcome" > results/E5-DNF.csv
 fi
 awk -F, 'NR==1 || $5=="timeout"' results/E5-DNF.csv > results/E5-walls.csv
-# Fan-out (one row per C) and the two storm variants, from the ablation.
-{
-    head -1 "$(ls results/E5-ablation-multiregion-reconciler-endpoint-update-c*.csv | head -1)"
-    tail -q -n +2 results/E5-ablation-multiregion-reconciler-endpoint-update-c*.csv | sort -t, -k2 -n
-} > results/E5-fanout-endpoint-update.csv 2>/dev/null || true
-awk -F, 'NR==1 || $2==0' results/E5-storm-multiregion.csv > results/E5-storm-simultaneous.csv || true
-awk -F, 'NR==1 || $2==50' results/E5-storm-multiregion.csv > results/E5-storm-staggered.csv || true
-
-# Congestion: join heal times with the per-point PATCH counts from the
-# request logs (SUT vs driver split by user agent).
-python3 congestion_summary.py results | tee -a "$PROGRESS" || true
 python3 heal_summary.py results | tee -a "$PROGRESS" || true
-# The price of a change per contender (CPU and API requests) from the
-# sampler, the request logs and this progress log's changeset timestamps.
-python3 price_summary.py results "$PROGRESS" | tee -a "$PROGRESS" || true
+# Dead time: join the restore times with the per-point status writes of
+# the contender from the request logs.
+python3 deadtime_summary.py results | tee -a "$PROGRESS" || true
 
 if [ "$RENDER" = yes ]; then
     ../render.sh results.org
 fi
-note "E5 sweep DONE; results in results/ (grid + disturb + corners + ablation + request logs)"
+note "E5 sweep DONE; results in results/ (cold start + grid + disturb + dead time + request logs)"

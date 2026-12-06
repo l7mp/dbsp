@@ -17,7 +17,7 @@
 // Usage:
 //   dbsp disturb.js --system=dgw|eg [--mode=reconciler|open|sotw|smith]
 //                   [--trace=multiregion-l4] [--regions=10] [--rounds=100]
-//                   [--noise=0.3] [--burst=0] [--seed=42]
+//                   [--noise=0.3] [--seed=42]
 //                   [--handshake=...] [--eg-handshake=...]
 //                   [--xds-address=...] [--out=results] [--timeout-ms=30000]
 
@@ -38,7 +38,6 @@ const argv = minimist(process.argv.slice(2), {
     mode: "reconciler",
     rounds: 100,
     noise: 0.3,
-    burst: 0,
     seed: 42,
     handshake: "/tmp/gw-plant/handshake.json",
     "eg-handshake": "/tmp/eg-serve/handshake.json",
@@ -60,7 +59,6 @@ const cfg = {
   system: argv.system,
   rounds: Number(argv.rounds),
   noise: Number(argv.noise),
-  burst: Number(argv.burst),
   seed: Number(argv.seed),
   out: argv.out,
   timeoutMs: Number(argv["timeout-ms"]),
@@ -211,7 +209,7 @@ async function churn() {
 if (!fs.existsSync(cfg.out)) {
   fs.mkdirSync(cfg.out);
 }
-const variant = cfg.burst > 0 ? "burst" : `l${cfg.noise}`;
+const variant = `l${cfg.noise}`;
 const tracePath = `${cfg.out}/E5-disturb-trace-${mode}-${variant}.csv`;
 if (fs.existsSync(tracePath)) {
   fs.rmSync(tracePath);
@@ -257,28 +255,17 @@ for (const topic of ["bench.watch.gateway", "bench.watch.route"]) {
   });
 }
 
-const burstRound = Math.floor(cfg.rounds / 2);
 let cumNoise = 0;
 const drifts = [];
-let healedRound = -1;
 
 for (let t = 1; t <= cfg.rounds; t++) {
   currentRound = t;
   await churn();
 
-  if (cfg.burst > 0) {
-    if (t === burstRound) {
-      for (let k = 0; k < cfg.burst; k++) {
-        tamper();
-        cumNoise++;
-      }
-    }
-  } else {
-    const k = noiseCount();
-    for (let j = 0; j < k; j++) {
-      tamper();
-      cumNoise++;
-    }
+  const k = noiseCount();
+  for (let j = 0; j < k; j++) {
+    tamper();
+    cumNoise++;
   }
 
   // Give the loop its chance to heal (closed loop converges within
@@ -287,9 +274,6 @@ for (let t = 1; t <= cfg.rounds; t++) {
 
   const d = drift();
   drifts.push(d);
-  if (cfg.burst > 0 && t >= burstRound && healedRound < 0 && d === 0) {
-    healedRound = t;
-  }
   csvAppend(tracePath, ["round", "drift", "cum_noise"], [t, d, cumNoise]);
 }
 
@@ -318,27 +302,14 @@ const half = drifts.slice(Math.floor(drifts.length / 2));
 const meanDrift = half.reduce((a, x) => a + x, 0) / (half.length || 1);
 const maxDrift = drifts.reduce((a, x) => Math.max(a, x), 0);
 
-if (cfg.burst > 0) {
-  const mttr = healedRound < 0 ? -1 : healedRound - burstRound;
-  csvAppend(
-    `${cfg.out}/E5-disturb-burst.csv`,
-    ["mode", "regions", "burst", "burst_round", "healed_round", "mttr_rounds", "runtime_errors"],
-    [mode, cfg.regions, cfg.burst, burstRound, healedRound, mttr, stack.runtimeErrors],
-  );
-  console.log(
-    `E5 disturb mode=${mode} burst=${cfg.burst}: mttr=${mttr < 0 ? "never" : mttr + " round(s)"} ` +
-      `max_drift=${maxDrift} runtime_errors=${stack.runtimeErrors}`,
-  );
-} else {
-  csvAppend(
-    `${cfg.out}/E5-disturb-steady.csv`,
-    ["mode", "lambda", "regions", "rounds", "mean_drift", "max_drift", "cum_noise", "runtime_errors"],
-    [mode, cfg.noise, cfg.regions, cfg.rounds, meanDrift.toFixed(2), maxDrift, cumNoise, stack.runtimeErrors],
-  );
-  console.log(
-    `E5 disturb mode=${mode} noise=${cfg.noise}: mean_drift(2nd half)=${meanDrift.toFixed(2)} ` +
-      `max=${maxDrift} injected=${cumNoise} runtime_errors=${stack.runtimeErrors}`,
-  );
-}
+csvAppend(
+  `${cfg.out}/E5-disturb-steady.csv`,
+  ["mode", "lambda", "regions", "rounds", "mean_drift", "max_drift", "cum_noise", "runtime_errors"],
+  [mode, cfg.noise, cfg.regions, cfg.rounds, meanDrift.toFixed(2), maxDrift, cumNoise, stack.runtimeErrors],
+);
+console.log(
+  `E5 disturb mode=${mode} noise=${cfg.noise}: mean_drift(2nd half)=${meanDrift.toFixed(2)} ` +
+    `max=${maxDrift} injected=${cumNoise} runtime_errors=${stack.runtimeErrors}`,
+);
 console.log(`STATS ${JSON.stringify(runtime.stats())}`);
 exit();

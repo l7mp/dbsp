@@ -49,9 +49,9 @@ def main():
 
     modes = sorted({m for (m, _) in by})
 
-    # w1/w4: latency vs N (one series file per mode/workload/P; the
+    # w1: latency vs N (one series file per mode/workload/P; the
     # suffixless file aliases the largest P - what results.org plots).
-    for wl in ("w1", "w4", "preload"):
+    for wl in ("w1", "preload"):
         for mode in modes:
             per_np = defaultdict(list)
             for r in by.get((mode, wl), []):
@@ -92,50 +92,6 @@ def main():
                 suffix = "" if p is None else f"-p{p}"
                 write(f"e6-w3-{mode}{suffix}.csv", ["lifetime_s", "detected", "mean_ms"], data)
 
-    # w5: per-event detection lag (largest N, largest P present).
-    for mode in modes:
-        rs = by.get((mode, "w5"), [])
-        if not rs:
-            continue
-        n = max(int(r["n"]) for r in rs)
-        p = max(int(r["p"]) for r in rs if int(r["n"]) == n)
-        data = [
-            [int(r["rep"]), round(float(r["value_ms"]), 1)]
-            for r in rs
-            if int(r["n"]) == n and int(r["p"]) == p and r["value_ms"]
-        ]
-        if data:
-            write(f"e6-w5-{mode}.csv", ["event", "lag_ms"], sorted(data))
-
-    # w6: the congestion table, one row per (mode, n, p): the heal time of
-    # one flip's corrections (param: the constraint statuses a flip changes)
-    # and the SUT's writes per correction, counted in the request log over
-    # each rep's epoch window.
-    cong = []
-    for mode in modes:
-        per_np = defaultdict(list)
-        for r in by.get((mode, "w6"), []):
-            per_np[(int(r["n"]), int(r["p"]))].append(r)
-        for (n, p), rs in sorted(per_np.items()):
-            heals = [float(r["value_ms"]) for r in rs if r["value_ms"]]
-            writes = []
-            for r in rs:
-                start, end = (int(x) for x in r["extra"].split(":"))
-                w = request_window(mode, n, p, start, end, WRITE_VERBS)
-                if w != "":
-                    writes.append(w)
-            if not heals:
-                continue
-            corrections = max(int(float(r["param"])) if r["param"] else p for r in rs)
-            cong.append([mode, n, p, len(rs),
-                         round(statistics.median(heals), 1), round(quantile(heals, 0.95), 1),
-                         sum(writes) if writes else "",
-                         round(statistics.mean(writes) / corrections, 2) if writes else ""])
-    if cong:
-        write("e6-congestion.csv",
-              ["mode", "n", "p", "reps", "heal_ms", "heal_p95_ms", "sut_writes", "per_fix"],
-              cong)
-
     # w2: the idle table - status writes from the driver rows, CPU/RSS from
     # the sampler, API requests from the request log, all sliced to the
     # idle window's epoch markers.
@@ -172,13 +128,9 @@ def proc_window(label, start, end):
         statistics.mean(rss) * page_kb / 1024, 1)
 
 
-WRITE_VERBS = {"create", "update", "patch", "delete"}
-
-
-def request_window(mode, n, p, start, end, verbs=None):
+def request_window(mode, n, p, start, end):
     """Count SUT requests in the window: everything that is neither the
-    driver (e6-driver user agent) nor the apiserver's own loopback,
-    restricted to the given verbs when verbs is set."""
+    driver (e6-driver user agent) nor the apiserver's own loopback."""
     path = os.path.join(RESULTS, f"requests-{mode}-{n}-{p}.log")
     if not os.path.exists(path):
         return ""
@@ -190,8 +142,6 @@ def request_window(mode, n, p, start, end, verbs=None):
             except json.JSONDecodeError:
                 continue
             if ev.get("stage") != "ResponseComplete":
-                continue
-            if verbs is not None and ev.get("verb") not in verbs:
                 continue
             ts = ev.get("stageTimestamp", "")
             ms = parse_epoch_ms(ts)

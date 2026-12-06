@@ -20,7 +20,7 @@ import sys
 def main(results):
     rows = []
     for path in sorted(glob.glob(os.path.join(results, "E5-disturb-heal-*.csv"))):
-        m = re.match(r"E5-disturb-heal-(.+)-(burst|l[0-9.]+)\.csv$", os.path.basename(path))
+        m = re.match(r"E5-disturb-heal-(.+)-(l[0-9.]+)\.csv$", os.path.basename(path))
         if not m:
             continue
         mode, variant = m.group(1), m.group(2)

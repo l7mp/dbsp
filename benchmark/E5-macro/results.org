@@ -34,9 +34,8 @@ the appendix as the architecture-isolating ablation: it shows that
 envoy-gateway's curves are reproduced by its architecture, not its
 implementation.
 
-E5 subsumes the former E3 (macro convergence, corners, embedded
-ablation) and E4 (status-tampering robustness): E1/E2 keep everything
-the artificial in-process setup can answer; everything real is here.
+E1/E2 keep everything the artificial in-process setup can answer;
+everything real is here.
 
 One asymmetry of the system itself must be said before any chart. The
 two control loops are NOT symmetric: the k8s->k8s loop is /closed/
@@ -115,11 +114,6 @@ the changed resource) is the same; (3) the envoy-gateway infra manager
 is not started and istiod runs manual-deployment gateways (no Envoy
 Deployments are provisioned - envtest has no kubelet to run them),
 which only removes API traffic those controllers would otherwise add.
-
-The price instruments are symmetric too: a /proc sampler records each
-contender's cumulative CPU and RSS once per second, and the plant's
-request-audit log attributes every API request to its author by user
-agent.
 
 ** Workloads
 
@@ -374,164 +368,35 @@ expressible from outside; the overwrite is the whole attack surface.
 \end{center}
 #+end_export
 
-Steady-state means per tampering rate λ and the burst-MTTR summary are
-in =results/E5-disturb-steady.csv= and =results/E5-disturb-burst.csv=
-(one burst of B tamperings at round T/2; MTTR = rounds to zero drift,
--1 = never healed).
+Steady-state means per tampering rate λ are in
+=results/E5-disturb-steady.csv=; =heal_summary.py= derives the
+distribution of the time an object stays wrong
+(=results/E5-heal-cdf-*.csv=).
 
-** Congestion: the loop behind a throttled client budget
+** Dead time: status writes per disturbance
 
-A real controller's writes queue behind its client-side rate limiter
-and behind a congested apiserver, so the watch confirms each correction
-/late/ - a real, tunable feedback dead time on a real apiserver, which
-is exactly the regime the E3 synthetic benchmark predicts trouble in.
-Here the delta-gateway SUT runs with a reduced =--qps= client budget,
-and after convergence a burst of B statuses is tampered at once
-(=congestion.js=). Two loops compared: /reconciler/ (which
-keeps the outstanding correction U alive and re-presents it until the
-watch confirms) and /smith/ (the SmithPredictor, which emits every
-correction exactly once and retires the late echoes by content).
-
-#+begin_export latex
-\begin{center}
-\begin{tikzpicture}
-\begin{loglogaxis}[width=.85\textwidth, height=.5\textwidth,
-    xlabel={SUT client budget [qps]}, ylabel={burst heal time [ms]},
-    grid=major, legend pos=north east, legend style={font=\small}]
-\addplot+ [thick, mark=*] table [x=qps, y=heal_ms, col sep=comma] {results/E5-congestion-reconciler-sum.csv};
-\addlegendentry{reconciler}
-\addplot+ [thick, mark=square*] table [x=qps, y=heal_ms, col sep=comma] {results/E5-congestion-smith-sum.csv};
-\addlegendentry{smith (SmithPredictor)}
-\end{loglogaxis}
-\end{tikzpicture}
-\end{center}
-#+end_export
-
-=results/E5-congestion.csv= (phase 5, =congestion_summary.py=) joins
-each point's heal time with the PATCH counts from the request-audit
-log, attributed by user agent: =sut_patches= is what the loop actually
-put on the wire, =per_fix= normalizes by the burst size (1.0 =
-exactly-once). Two readings. The /latency/ one: the smith loop drains
-the burst at the full limiter rate, while the closed loop's re-emitted
-corrections keep re-entering its own actuation path and stretch the
-same heal over a multiple of the time - the echo-storm mechanism,
-measured on a real apiserver. The /count/ one: the closed loop's wire
-duplicates are already suppressed by consumer-side backlog folding and
-no-op elision - framework machinery that re-derives, outside the
-algebra, what the SmithPredictor states inside it; the compensated loop
-needs neither.
-
-** The price of desired state
-
-Symmetric instruments over the convergence grid: the /proc sampler
-(=results/proc.csv=: cumulative CPU ticks and RSS per second, one
-labeled series per grid point) and the plant's request-audit log
-(=results/requests-<point>.log=, one JSON line per API request,
-attributable by user agent). The reading to extract: what the closed
-loop pays over open for the Reconciler (the answer at steady state is
-"nothing measurable" - the correction stream is empty when nothing is
-wrong), and both contenders' CPU/RSS/API-request budgets for the same
-delivered convergence.
-
-** Corners: where recompute genuinely hurts - and where we do
-
-Both systems on the same plant, same driver (=corner.js=).
+The contender reaches the API server through =../delayproxy=, which
+delivers every watch event after a fixed delay and passes every other
+request through untouched: the controller observes every change, its
+own writes included, one dead time late, while its writes land at once.
+The client budget is raised out of the way, so the dead time is the
+only limit on the loop. =deadtime.js= overwrites one status at a fixed
+rate, a different object every time, and records how long each status
+stays wrong; =deadtime_summary.py= counts the contender's status writes
+per disturbance in the request-audit log (=per_fix=; 1.0 is
+exactly-once actuation). The reconciler writes a correction again on
+every step it takes before the correction comes back on the watch, so
+its =per_fix= grows with the dead time; the smith loop writes once
+whenever its window (=window_ms=) covers the dead time.
 
 #+begin_export latex
 \begin{center}
-\begin{tikzpicture}
-\begin{loglogaxis}[width=.45\textwidth, height=.45\textwidth,
-    xlabel={routes $K$ (one gateway)}, ylabel={route-add -> xDS [ms]},
-    grid=major, legend pos=north west, legend style={font=\footnotesize}]
-\addplot table [x=routes, y=xds_median_ms, col sep=comma] {results/corner-megavhost-reconciler.csv};
-\addlegendentry{reconciler}
-\addplot+ [dashed] table [x=routes, y=xds_median_ms, col sep=comma] {results/corner-megavhost-sotw.csv};
-\addlegendentry{sotw}
-\addplot+ [dotted, thick] table [x=routes, y=xds_median_ms, col sep=comma] {results/corner-megavhost-eg.csv};
-\addlegendentry{envoy-gateway}
-\addplot+ [densely dotted] table [x=routes, y=xds_median_ms, col sep=comma] {results/corner-megavhost-istio.csv};
-\addlegendentry{istiod (krt)}
-\end{loglogaxis}
-\end{tikzpicture}
-\begin{tikzpicture}
-\begin{loglogaxis}[width=.45\textwidth, height=.45\textwidth,
-    xlabel={endpoints $E$ per backend}, ylabel={eps-update -> xDS [ms]},
-    grid=major, legend pos=north west, legend style={font=\footnotesize}]
-\addplot table [x=endpoints, y=xds_median_ms, col sep=comma] {results/corner-endpointheavy-reconciler.csv};
-\addlegendentry{reconciler}
-\addplot+ [dashed] table [x=endpoints, y=xds_median_ms, col sep=comma] {results/corner-endpointheavy-sotw.csv};
-\addlegendentry{sotw}
-\addplot+ [dotted, thick] table [x=endpoints, y=xds_median_ms, col sep=comma] {results/corner-endpointheavy-eg.csv};
-\addlegendentry{envoy-gateway}
-\addplot+ [densely dotted] table [x=endpoints, y=xds_median_ms, col sep=comma] {results/corner-endpointheavy-istio.csv};
-\addlegendentry{istiod (krt)}
-\end{loglogaxis}
-\end{tikzpicture}
+\IfFileExists{results/E5-deadtime.csv}{\pgfplotstabletypeset[col sep=comma, string type,
+    columns={mode,dead_ms,window_ms,healed,median_ms,p95_ms,sut_writes,per_fix},
+    every head row/.style={before row=\toprule, after row=\midrule},
+    every last row/.style={after row=\bottomrule}]{results/E5-deadtime.csv}}{}
 \end{center}
 #+end_export
-
-The honest limit: when the touched artifact is itself O(N) - one vhost
-with K routes, one load assignment with E endpoints - incremental
-convergence degrades to the artifact size and the recompute
-architectures catch up.
-
-#+begin_export latex
-\begin{center}
-\begin{tikzpicture}
-\begin{loglogaxis}[width=.85\textwidth, height=.5\textwidth,
-    xlabel={endpoint updates per second}, ylabel={delivery latency [ms]},
-    grid=major, legend pos=north west, legend style={font=\small}]
-\addplot table [x=rate, y=lat_median_ms, col sep=comma] {results/corner-saturation-reconciler.csv};
-\addlegendentry{reconciler (median)}
-\addplot+ [densely dashed] table [x=rate, y=lat_p95_ms, col sep=comma] {results/corner-saturation-reconciler.csv};
-\addlegendentry{reconciler (p95)}
-\addplot+ [dashed] table [x=rate, y=lat_median_ms, col sep=comma] {results/corner-saturation-sotw.csv};
-\addlegendentry{sotw (median)}
-\addplot+ [dotted, thick] table [x=rate, y=lat_median_ms, col sep=comma] {results/corner-saturation-eg.csv};
-\addlegendentry{envoy-gateway (median)}
-\addplot+ [densely dotted] table [x=rate, y=lat_median_ms, col sep=comma] {results/corner-saturation-istio.csv};
-\addlegendentry{istiod (krt, median)}
-\end{loglogaxis}
-\end{tikzpicture}
-\end{center}
-#+end_export
-
-Saturation: sustained endpoint churn at a fixed rate; the knee where
-latency diverges (and the =lost= column goes non-zero) is the maximum
-sustainable churn - the elevator-pitch scenario.
-
-*Amplification* (=corner-amplification-{annotation,label}-<arch>.csv=):
-the dependency-granularity probe. One gateway admits N routes from a
-label-selected namespace; a field of that namespace churns at a fixed
-rate while an endpoint-update probe measures interference and the /proc
-sampler prices the recompute. Two variants: an /annotation/ (outside
-every gateway semantic) and a /label/ (inside the admission selector's
-input, though never matched by it). The smoke already shows the
-two-sided truth. Annotation churn: delta-gateway pays exactly zero (the
-delta dies at the input projection - the algebra's field granularity),
-istiod pays a small recompute-then-suppress cost per event (krt
-invalidates at object granularity, then equality-compares). Label
-churn: istiod is unaffected (krt's dependency filters are
-membership-semantic - a label change that does not change selector
-membership invalidates nothing), while delta-gateway's namespace⋈routes
-join fans the changed namespace document out to all N route rows before
-downstream projections cancel it - probe latency 8 ms -> 681 ms at
-N=500, rate 20/s. Hand-rolled dependency tracking is /well/-rolled
-exactly where its author thought to filter, and blind where they did
-not; the algebraic pipeline is free wherever a projection kills the
-delta, and pays the join fan-out where it does not - with the fix being
-a principled query rewrite (evaluate selectors against namespaces
-before the fan-out join), not a new cache.
-
-** The price of the real API path (ablation)
-
-The same controller hosted in-process on the embedded API server
-(=ablation.js=: real watch/patch machinery and delta-ADS data plane,
-no etcd, no HTTP) against the envtest grid above. The delta is the
-cost of the real Kubernetes API path - apiserver + etcd round trips on
-the watch, patch and echo legs. Compare
-=results/E5-ablation-multiregion-reconciler-*.csv= against the
-same-changeset grid CSVs; both carry identical columns.
 
 * Appendix
 
@@ -559,50 +424,6 @@ on its architecture rather than its implementation.
 \end{tikzpicture}
 \end{center}
 #+end_export
-
-** Fan-out: time-to-last-client vs. client count
-
-On the embedded stack (the API plant is not in the measured path).
-
-#+begin_export latex
-\begin{center}
-\begin{tikzpicture}
-\begin{loglogaxis}[width=.85\textwidth, height=.5\textwidth,
-    xlabel={delta-ADS clients $C$}, ylabel={endpoint-update -> last client [ms]},
-    grid=major, legend pos=north west, legend style={font=\small}]
-\addplot table [x=clients, y=xds_last_median_ms, col sep=comma] {results/E5-fanout-endpoint-update.csv};
-\addlegendentry{median}
-\addplot+ [dashed] table [x=clients, y=xds_last_p95_ms, col sep=comma] {results/E5-fanout-endpoint-update.csv};
-\addlegendentry{p95}
-\end{loglogaxis}
-\end{tikzpicture}
-\end{center}
-#+end_export
-
-The server keeps per-stream delta state and broadcasts the full
-resource set to every client (no per-node scoping - a known roadmap
-item), so this is worst-case fan-out.
-
-** Reconnect storm
-
-#+begin_export latex
-\begin{center}
-\begin{tikzpicture}
-\begin{loglogaxis}[width=.85\textwidth, height=.5\textwidth,
-    xlabel={clients $C$ joining}, ylabel={time to all synced [ms]},
-    grid=major, legend pos=north west, legend style={font=\small}]
-\addplot table [x=clients, y=sync_ms, col sep=comma] {results/E5-storm-simultaneous.csv};
-\addlegendentry{simultaneous}
-\addplot+ [dashed] table [x=clients, y=sync_ms, col sep=comma] {results/E5-storm-staggered.csv};
-\addlegendentry{staggered (50 ms)}
-\end{loglogaxis}
-\end{tikzpicture}
-\end{center}
-#+end_export
-
-A dataplane fleet restart (all Envoys reconnecting at once) is a real
-operational event for per-gateway dataplane deployments; each joining
-client costs the server one full initial sync.
 
 * Reading the numbers
 
@@ -632,9 +453,6 @@ below record what the harness bring-up already established
   queued deltas) plus no-op merge-patch elision in the patcher cut
   that preload to 945 ms and ~200 requests. The harness paid for
   itself before producing a single figure.
-- The embedded-vs-envtest delta (the API-path price) is visible
-  already in the smoke: endpoint-update 3.4 ms embedded vs. ~8-11 ms
-  through the plant.
 - *Hand-rolled vs. principled incrementality*: istiod's krt layer is
   genuinely incremental - statuses land in ~13 ms and, with the push
   debounce disabled, endpoint updates reach the wire in ~7 ms, squarely
@@ -646,5 +464,5 @@ below record what the harness bring-up already established
   the smoke): the hand-rolled incremental loop is closed on the status
   side. What separates hand-rolled from principled is then not the
   small-scale constant but where the incrementality breaks: the
-  dependency granularity (see the amplification corner) and the
-  batching istio needs as a safety net where the algebra needs none.
+  dependency granularity and the batching istio needs as a safety net
+  where the algebra needs none.
