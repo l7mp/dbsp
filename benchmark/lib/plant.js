@@ -1,6 +1,8 @@
 // A minimal in-process plant: the keyed store the controller drives. It
-// models exactly what the DBSP control-loop theory assumes the plant to be
-// (z^-1 ∘ I: an integrator holding the last written state) while staying
+// models the set plant of the DBSP control-loop theory, an integrator
+// clipped per key at every step (S[t] = dist_pi(S[t-1] + U[t])): a write
+// replaces the object held under its key, writing an object the store
+// already holds and deleting one it does not hold are no-ops. It stays
 // observable from JS with zero measurement delay.
 //
 // The apply semantics per architectural mode:
@@ -19,10 +21,7 @@
 //
 // Out-of-band tampering (the noise generators) mutates the store directly;
 // when the circuit has an observed topic the mutation is also reported on
-// it, exactly as a Kubernetes watch would report a kubectl edit. With the
-// echo option the snapshot and delta plants report their own writes too
-// (the reconciled plant always does): the watch of a controller that
-// watches the kind it writes.
+// it, exactly as a Kubernetes watch would report a kubectl edit.
 
 const { stableStringify } = require("./measure.js");
 
@@ -34,29 +33,9 @@ class Plant {
     this.store = new Map(); // key -> { doc, json }
     this.writes = 0; // objects written (incl. deletes), one per key and apply
     this.writeBytes = 0; // serialized bytes written
-    this.lastFeedback = 0; // entries fed back on the last step
-    this.echo = !!opts.echo;
     // touched maps every key written in the current apply to its entry
     // before the apply (null for an absent key).
     this.touched = null;
-    this.applied = 0; // entries RECEIVED by the applier (actuation volume)
-    // Feedback dead time, in ticks: observed-topic publications are held
-    // back deadTime tick() calls (0 = immediate, the classical one-step
-    // feedback model). The driver clocks tick() once per round.
-    this.deadTime = opts.deadTime || 0;
-    this.clock = 0;
-    this.fbQueue = [];
-    // additive mode: a weight-integrating store keyed by content (the
-    // Z-set integrator with NO dist clamp - the plant the model warns
-    // about).
-    this.aw = new Map(); // json -> { doc, w }
-    // Write-loss injection: each correction entry is dropped with
-    // probability dropP BEFORE it reaches the store - the write was
-    // actuated but never landed, so there is no state change and no echo.
-    // dropRng is the seeded uniform source; dropped counts the losses.
-    this.dropP = opts.dropP || 0;
-    this.dropRng = opts.dropRng || Math.random;
-    this.dropped = 0;
   }
 
   // connect installs the plant as the collector's apply hook.
@@ -65,7 +44,6 @@ class Plant {
   }
 
   applyStep(entries) {
-    this.applied += entries.length;
     this.touched = new Map();
     switch (this.mode) {
       case "sotw":
@@ -78,91 +56,13 @@ class Plant {
         this.applyDelta(entries);
         break;
       case "reconciled":
-      case "smith":
-      case "idempotent":
         this.applyCorrection(entries);
-        break;
-      case "additive":
-        this.applyAdditive(entries);
         break;
       default:
         throw new Error(`unknown plant mode: ${this.mode}`);
     }
     this.writes += this.touched.size;
-    if (this.echo && (this.mode === "sotw" || this.mode === "sotw-diff" || this.mode === "incremental")) {
-      const fb = [];
-      for (const [key, prior] of this.touched) {
-        const cur = this.store.get(key);
-        if (prior && (!cur || cur.json !== prior.json)) {
-          fb.push([prior.doc, -1]);
-        }
-        if (cur && (!prior || prior.json !== cur.json)) {
-          fb.push([cur.doc, 1]);
-        }
-      }
-      this.publishFb(fb);
-    }
     this.touched = null;
-  }
-
-  // publishFb sends feedback on the observed topic, delayed by the
-  // configured dead time (in driver ticks).
-  publishFb(fb) {
-    if (!this.observed || fb.length === 0) {
-      return;
-    }
-    if (this.deadTime === 0) {
-      publish(this.observed, fb);
-      return;
-    }
-    this.fbQueue.push({ due: this.clock + this.deadTime, fb: fb });
-  }
-
-  // tick advances the feedback clock and releases the deliveries whose
-  // dead time expired. The driver calls it once per round.
-  tick() {
-    this.clock++;
-    while (this.fbQueue.length > 0 && this.fbQueue[0].due <= this.clock) {
-      publish(this.observed, this.fbQueue.shift().fb);
-    }
-  }
-
-  // applyAdditive integrates the received delta by content WITHOUT the
-  // set clamp: weights accumulate, so a re-applied correction
-  // double-counts - the additive plant of the model, deployed. The plant
-  // echoes what it absorbed (its state delta equals the applied delta).
-  applyAdditive(entries) {
-    for (const [doc, w] of entries) {
-      const json = stableStringify(doc);
-      const cur = this.aw.get(json);
-      const next = (cur ? cur.w : 0) + w;
-      if (next === 0) {
-        this.aw.delete(json);
-      } else {
-        this.aw.set(json, { doc: doc, w: next });
-      }
-      this.writes++;
-      this.writeBytes += json.length;
-    }
-    this.lastFeedback = entries.length;
-    this.publishFb(entries.map(([d, w]) => [d, w]));
-  }
-
-  // additiveDrift measures the additive store against the oracle: the sum
-  // of |held weight - desired weight| over all contents.
-  additiveDrift(oracle) {
-    const desired = new Set(oracle.values());
-    let d = 0;
-    for (const json of desired) {
-      const cur = this.aw.get(json);
-      d += Math.abs((cur ? cur.w : 0) - 1);
-    }
-    for (const [json, rec] of this.aw) {
-      if (!desired.has(json)) {
-        d += Math.abs(rec.w);
-      }
-    }
-    return d;
   }
 
   // set and del write one object; the apply counts the distinct keys it
@@ -265,10 +165,6 @@ class Plant {
   applyCorrection(entries) {
     const fb = [];
     for (const [doc, w] of entries) {
-      if (this.dropP > 0 && this.dropRng() < this.dropP) {
-        this.dropped++;
-        continue;
-      }
       const key = this.keyFn(doc);
       const json = stableStringify(doc);
       const cur = this.store.get(key);
@@ -287,14 +183,16 @@ class Plant {
         }
       }
     }
-    this.lastFeedback = fb.length;
-    this.publishFb(fb);
+    this.report(fb);
   }
 
-  // report publishes an out-of-band store mutation on the observed topic,
-  // if the circuit has one: the watch reporting external tampering.
+  // report publishes a change of the store on the observed topic, if the
+  // circuit has one: the watch reporting the plant's own writes and
+  // external tampering alike.
   report(fb) {
-    this.publishFb(fb);
+    if (this.observed && fb.length > 0) {
+      publish(this.observed, fb);
+    }
   }
 
   // quiesce settles the reconciliation loop. In reconciled mode the plant

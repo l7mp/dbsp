@@ -12,17 +12,25 @@
 //                shipping.
 //   incremental: automatically incrementalized circuit (Model 3). Both
 //                compute and update are delta-sized, but the loop is open.
-//   reconciled:  incremental + desired-state Reconciler (Model 4). The
+//   sotw-reconciled: the desired-state Reconciler alone, evaluated on
+//                snapshots (the plain commit): every step recomputes the
+//                full desired state and emits its difference from the full
+//                observed state, U = D - Y. The snapshot form of the next
+//                mode, as sotw-diff is the snapshot form of incremental.
+//   reconciled:  incremental + desired-state Reconciler. The
 //                output emits the outstanding correction U = I(dD - dY);
 //                the "observed" input carries the plant feedback.
+//   go, go-watch, go-typed, go-typed-watch: no circuit. The native Go
+//                controller of benchmark/gocontroller runs on the same
+//                topics, attached to the runtime bus by the dbsp-go
+//                binary. The watch variants also run a pass on every
+//                event of the observed topic; the typed variants decode
+//                the documents into Go structs on ingest.
 //
 // The optional indexed flag switches @join from the generic cartesian
 // product (predicate evaluated on every pair) to the indexed equi-join.
 
 const OBSERVED = "observed";
-// TICK is the dual-rate Smith window clock: the driver pulses it once per
-// round in smith mode.
-const TICK = "tick";
 const OUTPUT = "endpoints";
 
 const JOIN_PRED = {
@@ -69,19 +77,19 @@ function stages(kase, indexed) {
 
 // compile builds and validates the circuit for (kase, mode). Returns
 // { circuit, output, observed } where observed names the plant-feedback
-// topic when the circuit has one and is null otherwise. The closed modes
-// read the observed topic; with the watch option every other mode
-// subscribes to it too, as an input the program never reads: the
-// controller watches the kind it writes, and every watch event triggers a
-// step that recomputes the output from the unchanged reference.
+// topic when the circuit has one and is null otherwise: the closed modes
+// read the observed topic.
 function compile(opts) {
   const kase = opts.case;
   const mode = opts.mode;
   const indexed = !!opts.indexed;
 
+  if (mode.startsWith("go")) {
+    return { circuit: null, output: OUTPUT, observed: OBSERVED };
+  }
+
   const inputs = ["pods", "services"];
-  const closed = mode === "reconciled" || mode === "smith";
-  const observed = closed || !!opts.watch;
+  const observed = mode === "sotw-reconciled" || mode === "reconciled";
   if (observed) {
     inputs.push(OBSERVED);
   }
@@ -101,24 +109,15 @@ function compile(opts) {
       // No transforms: the commit boundary configuration below decides
       // whether the output ships the level (sotw) or its delta.
       break;
+    case "sotw-reconciled":
+      c.transform([{ name: "Reconciler", pairs: [[OBSERVED, OUTPUT]] }]);
+      break;
     case "incremental":
       c.transform([{ name: "Incrementalizer" }]);
       break;
     case "reconciled":
       c.transform([{ name: "Incrementalizer" }, { name: "Reconciler", pairs: [[OBSERVED, OUTPUT]] }]);
       break;
-    case "smith": {
-      // The dual-rate Smith: the compensation window is k ticks of the TICK
-      // input, which the driver pulses once per round (one empty document
-      // asserted per tick, the Tick source's pulse contract), so the window
-      // is k rounds against the plant's dead time in rounds.
-      const k = Number(opts.smithK);
-      if (!Number.isInteger(k) || k < 1) {
-        throw new Error(`mode smith needs an integer window smithK >= 1 ticks, got ${opts.smithK}`);
-      }
-      c.transform([{ name: "Incrementalizer" }, { name: "DualRateSmith", pairs: [[OBSERVED, OUTPUT]], k, tick: TICK }]);
-      break;
-    }
     default:
       throw new Error(`unknown mode: ${mode}`);
   }
@@ -131,4 +130,8 @@ function compile(opts) {
   return { circuit: c, output: OUTPUT, observed: observed ? OBSERVED : null };
 }
 
-module.exports = { compile, OUTPUT, OBSERVED, TICK };
+// CLOSED lists the modes that write the correction U against the observed
+// state; their plant applies it idempotently and reports its own changes.
+const CLOSED = ["sotw-reconciled", "reconciled", "go", "go-watch", "go-typed", "go-typed-watch"];
+
+module.exports = { compile, OUTPUT, OBSERVED, CLOSED };

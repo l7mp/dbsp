@@ -4,9 +4,10 @@
 // with the plant behind the controller's back; the drift between the plant
 // and the analytically known desired state is sampled every round.
 //
-// No controller but the reconciled one watches the Endpoints it writes, so
-// the tampering reaches only M4. The other architectures react only to
-// their inputs: a background pod IP churn, once every --churn-period rounds
+// Only the desired-state modes watch the Endpoints they write (the Go
+// controller in its go-watch variant), so the tampering reaches only them.
+// The other architectures react only to their inputs: a background pod IP
+// churn, once every --churn-period rounds
 // with a jitter of a quarter period, makes every architecture write. M1
 // rewrites the whole level on each churn, which repairs every tampered
 // object at once; M2 and M3 write the churned service only.
@@ -16,7 +17,7 @@
 // the reconciled loop react to each watch report, (3) sample drift.
 //
 // Usage:
-//   dbsp bench.js --mode=<sotw|sotw-diff|incremental|reconciled> [--n=1000]
+//   dbsp bench.js --mode=<sotw|sotw-diff|incremental|sotw-reconciled|reconciled|go|go-watch|go-typed|go-typed-watch> [--n=1000]
 //                 [--rounds=1000] [--noise=0.2] [--churn-period=50]
 //                 [--burst=0] [--seed=42] [--out=results] [--timeout-ms=60000]
 //
@@ -66,7 +67,7 @@ const collector = new Collector(compiled.output);
 // Model 2 leaves through the output adapter as a delta, so its plant
 // applies deltas like the incremental modes.
 const plant = new Plant({
-  mode: cfg.mode === "sotw-diff" ? "incremental" : cfg.mode,
+  mode: endpoints.CLOSED.includes(cfg.mode) ? "reconciled" : cfg.mode === "sotw-diff" ? "incremental" : cfg.mode,
   keyFn: (d) => d.metadata.name,
   observed: compiled.observed,
 });
@@ -131,9 +132,11 @@ function nextChurn(t) {
   return t + cfg.churnPeriod - j + Math.floor(churnRng() * (2 * j + 1));
 }
 
-// disturb injects one disturbance and, in reconciled mode, lets the loop
-// react to the watch report; heal collects the time from the injection to
-// the correction step.
+// disturb injects one disturbance and, in the modes that react to the
+// watch report (every closed mode but the Go controller without its
+// Endpoints watch), lets the loop react to it; heal collects the time from
+// the injection to the correction step.
+const reacts = endpoints.CLOSED.includes(cfg.mode) && cfg.mode !== "go" && cfg.mode !== "go-typed";
 const heal = [];
 async function disturb() {
   const kind = noise.pick(noiseRng, ["delete", "corrupt", "insert"]);
@@ -141,7 +144,7 @@ async function disturb() {
   if (!noise.inject(plant, noiseRng, kind, managed)) {
     return false;
   }
-  if (cfg.mode === "reconciled") {
+  if (reacts) {
     await collector.waitSteps(1, cfg.timeoutMs, "disturbance report");
     heal.push(performance.now() - t0);
   }

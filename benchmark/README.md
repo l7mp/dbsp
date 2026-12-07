@@ -3,7 +3,8 @@
 Benchmark suite for the scalable-and-robust desired-state control paper.
 One declarative controller definition, the architectures obtained purely
 by compile-time transforms - state of the world, SotW + diff shipping,
-open-loop incremental, incremental desired-state reconciliation - 
+open-loop incremental, snapshot and incremental desired-state
+reconciliation - 
 measured at exact protocol boundaries. E1 and E2 exercise a microscopic
 endpoints controller against an in-process plant (everything the
 artificial setup can answer: scaling exponents, the drift taxonomy); E5

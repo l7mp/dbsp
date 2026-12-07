@@ -193,6 +193,11 @@ func (v *VM) Close() {
 	})
 }
 
+// Runtime returns the default DBSP runtime of the VM, the one the naked JS
+// globals publish to and subscribe on. An embedding program uses it to attach
+// its own components to the pub/sub bus the script runs on.
+func (v *VM) Runtime() *dbspruntime.Runtime { return v.runtime }
+
 func (v *VM) RunFile(path string) error {
 	v.logger.Info("running script", "path", path)
 	absPath, err := filepath.Abs(path)

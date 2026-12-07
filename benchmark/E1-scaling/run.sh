@@ -4,6 +4,9 @@
 #   ./run.sh            fast profile (laptop-sized, minutes)
 #   SCALE=full ./run.sh full profile (paper-sized, hours; run on a server)
 #   RENDER=no ./run.sh  skip chart rendering
+#   MODES="go go-watch" KEEP=yes ./run.sh
+#                       run the listed modes only and keep the results of
+#                       the others (the ratio sweep)
 #
 # Every (case, mode, N) point runs in a fresh dbsp process; bench.js
 # appends one summary row per point to results/E1-<case>-<mode>.csv.
@@ -13,17 +16,25 @@ cd "$(dirname "$0")"
 
 DBSP="${DBSP:-../../js/bin/dbsp}"
 [ -x "$DBSP" ] || { echo "dbsp binary not found at $DBSP - run 'make build' first (or set DBSP)" >&2; exit 1; }
+# The native Go controller runs on dbsp-go, the same runtime with the
+# controller attached to its bus; the stdlib is found next to the dbsp
+# binary only, so name it for both.
+DBSP_GO="${DBSP_GO:-../gocontroller/dbsp-go}"
+export DBSP_STDLIB="${DBSP_STDLIB:-$(cd ../../js/stdlib && pwd)}"
 SCALE="${SCALE:-fast}"
 RENDER="${RENDER:-yes}"
+MODES="${MODES:-incremental reconciled sotw sotw-diff sotw-reconciled go go-watch go-typed go-typed-watch}"
 
-rm -f results/*.csv
+[ "${KEEP:-no}" = yes ] || rm -f results/*.csv
 mkdir -p results
 
 # point <case> <mode> <n> <reps> [--indexed]
 point() {
     local kase="$1" mode="$2" n="$3" reps="$4"; shift 4
+    local bin="$DBSP"
+    case "$mode" in go*) bin="$DBSP_GO" ;; esac
     echo ">>> case=$kase mode=$mode n=$n reps=$reps $*"
-    "$DBSP" bench.js --case="$kase" --mode="$mode" --n="$n" --reps="$reps" "$@" 2>&1 |
+    "$bin" bench.js --case="$kase" --mode="$mode" --n="$n" --reps="$reps" "$@" 2>&1 |
         grep -iE "E1 case=|STATS |error" || true
 }
 
@@ -51,11 +62,9 @@ from() {
 # modes take fewer reps.
 if [ "${CASES:-ratio}" = ratio ]; then
     for k in 1 10 100; do
-        for mode in incremental reconciled; do
-            for n in $(from "$k" $NS_FAST); do point ratio "$mode" "$n" "$REPS" --k="$k"; done
-        done
-        for mode in sotw sotw-diff; do
-            for n in $(from "$k" $NS_FAST); do point ratio "$mode" "$n" "$REPS_SLOW" --k="$k"; done
+        for mode in $MODES; do
+            case "$mode" in sotw*) reps="$REPS_SLOW" ;; *) reps="$REPS" ;; esac
+            for n in $(from "$k" $NS_FAST); do point ratio "$mode" "$n" "$reps" --k="$k"; done
         done
     done
 fi

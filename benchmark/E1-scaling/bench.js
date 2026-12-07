@@ -3,7 +3,7 @@
 // single point and appends one summary row per invocation.
 //
 // Usage:
-//   dbsp bench.js --case=<ratio|join|pair|fanout> --mode=<sotw|sotw-diff|incremental|reconciled>
+//   dbsp bench.js --case=<ratio|join|pair|fanout> --mode=<sotw|sotw-diff|incremental|sotw-reconciled|reconciled|go|go-watch|go-typed|go-typed-watch>
 //                 --n=<N> [--k=1] [--reps=20] [--warmup=3] [--indexed] [--out=results]
 //                 [--timeout-ms=120000]
 //
@@ -56,7 +56,7 @@ const collector = new Collector(compiled.output);
 // wholesale. Model 2 (sotw-diff) leaves through the output adapter as a
 // delta, so its plant applies deltas like the incremental modes.
 const plant = new Plant({
-  mode: cfg.mode === "sotw-diff" ? "incremental" : cfg.mode,
+  mode: endpoints.CLOSED.includes(cfg.mode) ? "reconciled" : cfg.mode === "sotw-diff" ? "incremental" : cfg.mode,
   keyFn: keyFn,
   observed: compiled.observed,
 });

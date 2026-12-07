@@ -1,6 +1,8 @@
 # Driver for the benchmark suite. Run from this directory.
 #
-#   make build     build the dbsp CLI the benchmarks run on (js/bin/dbsp)
+#   make build     build the dbsp CLI the benchmarks run on (js/bin/dbsp) and
+#                  dbsp-go, the same runtime with the native Go Endpoints
+#                  controller of the micros on its bus
 #   make prep      one-shot provisioning: build dbsp, download the envtest
 #                  control-plane binaries, clone+build every contender
 #                  (envoy-gateway serve binary, istiod, gatekeeper), the
@@ -104,6 +106,7 @@ help:
 
 build:
 	cd ../js && $(MAKE) build
+	cd gocontroller && go build -o dbsp-go .
 
 # One-shot provisioning of every artifact the sweeps need, so a long run
 # never pauses to download or compile.

@@ -1,12 +1,17 @@
 # E1 - scaling: does reaction cost scale with the change or the world?
 
-One declarative endpoints controller, four architectures obtained purely
+One declarative endpoints controller, five architectures obtained purely
 by commit boundary configuration and compile-time transforms - `sotw`
-(Model 1: input adapters only, full recompute, full-state ship),
-`sotw-diff` (Model 2: the plain commit, same recompute, delta ship),
-`incremental` (open-loop O(|Δ|)), `reconciled` (incremental +
-desired-state feedback) - measured against an in-process plant. Metric: per-delta latency and update size as a function of
-base-config size N.
+(M1: input adapters only, full recompute, full-state ship), `sotw-diff`
+(M2: the plain commit, same recompute, delta ship), `incremental` (M3:
+open-loop O(|Δ|)), `sotw-reconciled` (M4: desired-state feedback on
+snapshots, U = D - Y), `reconciled` (M5: incremental + desired-state
+feedback) - measured against an in-process plant. The `go` modes replace
+the circuit by the native Go controller of `../gocontroller` (the
+reconcile pattern of controller-runtime, an M4 in Go) on the same topics:
+`go`, `go-watch` (also a pass on every Endpoints event), and the `-typed`
+variants that decode the objects into Go structs. Metric: per-delta
+latency and update size as a function of base-config size N.
 
 Cases: `ratio` (the headline: N pods, k per service, the indexed join and
 @groupBy; the measured change is a pod IP churn, `--k=1|10|100`, the
